@@ -35,7 +35,7 @@ class MemoryManager:
         """根据 session_id 生成对应的磁盘文件路径。"""
         return self.sessions_dir / f"{session_id}.json"
 
-    def save(self, session_id: str, messages: list[dict[str, str]]) -> None:
+    def save(self, session_id: str, messages: list[dict]) -> None:
         """
         将对话历史保存到磁盘。
 
@@ -48,7 +48,7 @@ class MemoryManager:
             # ensure_ascii=False 保证中文不会被转义成 \uXXXX
             json.dump(messages, f, ensure_ascii=False, indent=2)
 
-    def load(self, session_id: str) -> list[dict[str, str]]:
+    def load(self, session_id: str) -> list[dict]:
         """
         从磁盘加载对话历史。
 
@@ -62,7 +62,7 @@ class MemoryManager:
             return json.load(f)
 
     @staticmethod
-    def truncate(messages: list[dict[str, str]], max_limit: int) -> list[dict[str, str]]:
+    def truncate(messages: list[dict], max_limit: int) -> list[dict]:
         """
         滑动窗口裁剪：仅保留最近 max_limit 条消息。
 
