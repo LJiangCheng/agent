@@ -9,8 +9,12 @@ DeepSeek Agent Demo —— 入口脚本
     python main.py --session-id demo  # 指定会话 ID，可续聊
     python main.py --temperature 0.5  # 调整模型参数
 
+环境变量:
+    QWEN_AGENT_MODE=normal|agent  — 控制对话模式（normal=纯文本，agent=流式+工具调用）
+
 交互命令（在聊天过程中输入）:
     /model    — 查看或切换模型（/model flash | /model pro）
+    /think    — 查看或切换思考模式（/think on | /think off）
     /clear    — 清空当前对话历史
     /save     — 手动保存当前会话
     /sessions — 查看所有已保存的会话
@@ -26,7 +30,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.chat_engine import ChatEngine
-from src.client import QwenClient, QwenClientError, ChatResponse
+from src.client import QwenClient, QwenClientError, ChatResponse, StreamChunk
 from src.memory import MemoryManager
 from src.tools import BUILTIN_TOOLS, execute_tool
 
@@ -48,17 +52,53 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def print_welcome(session_id: str, enable_streaming: bool, enable_tools: bool, model: str) -> None:
+def parse_agent_mode() -> str:
+    """
+    解析 QWEN_AGENT_MODE 环境变量，合法值为 'normal' / 'agent'。
+    非法值或不设置时默认返回 'normal'。
+    """
+    mode = os.getenv("QWEN_AGENT_MODE", "normal").strip().lower()
+    if mode in ("normal", "agent"):
+        return mode
+    return "normal"
+
+
+def parse_think_command(user_input: str) -> dict:
+    """
+    解析 /think 命令，返回包含 action 的字典。
+    可能的 action: 'status' / 'on' / 'off' / 'invalid' / 'not_command'
+    """
+    # 精确匹配：必须是 "/think" 或 "/think <arg>"
+    if user_input != "/think" and not user_input.startswith("/think "):
+        return {"action": "not_command"}
+
+    parts = user_input[len("/think"):].strip().split()
+    if not parts:
+        return {"action": "status"}
+
+    arg = parts[0].lower()
+    if arg == "on":
+        return {"action": "on"}
+    elif arg == "off":
+        return {"action": "off"}
+    else:
+        return {"action": "invalid", "hint": "用法: /think [on|off]"}
+
+
+def print_welcome(session_id: str, mode: str, enable_thinking: bool, model: str) -> None:
     """打印欢迎信息和可用命令提示。"""
+    mode_text = "Agent (流式 + 工具)" if mode == "agent" else "普通对话"
+    thinking_text = "开启" if enable_thinking else "关闭"
     print(f"\n{'=' * 50}")
     print(f"  DeepSeek Agent Demo")
     print(f"  当前会话 ID: {session_id}")
     print(f"  当前模型: {model}")
-    print(f"  流式输出: {'开启' if enable_streaming else '关闭'}")
-    print(f"  工具调用: {'开启' if enable_tools else '关闭'}")
+    print(f"  对话模式: {mode_text}")
+    print(f"  思考模式: {thinking_text}")
     print(f"{'=' * 50}")
     print("  可用命令:")
     print("    /model    - 查看或切换模型（/model flash | /model pro）")
+    print("    /think    - 查看或切换思考模式（/think on | /think off）")
     print("    /clear    - 清空当前会话历史")
     print("    /save     - 保存当前会话到磁盘")
     print("    /sessions - 列出所有已保存的会话")
@@ -76,16 +116,15 @@ def handle_turn(
     chat_engine: ChatEngine,
     user_input: str,
     max_history: int,
-    enable_streaming: bool,
-    enable_tools: bool,
+    mode: str,
+    enable_thinking: bool,
 ) -> None:
     """
     处理用户的一轮输入，封装完整的单轮对话逻辑。
 
-    根据配置，可能走以下三条路径之一：
-      1. 流式模式（enable_streaming=True）：调用 chat_stream()，逐字打印
-      2. 工具调用模式（enable_tools=True）：调用 chat_with_tools()，处理 tool_calls 闭环
-      3. 普通模式：调用 chat()，一次性返回文本
+    根据 QWEN_AGENT_MODE 走两条路径之一：
+      1. normal 模式：调用 chat()，一次性返回文本
+      2. agent 模式：调用 chat_stream_with_tools()，流式渲染 + 工具调用闭环
 
     异常处理：
       - 网络或服务异常：回滚最后一条用户消息，让用户可重新输入
@@ -101,115 +140,135 @@ def handle_turn(
     )
 
     # -----------------------------------------------------------
-    # 路径 A：流式输出
+    # 路径 A：agent 模式 —— 流式 + 工具调用协同
     # -----------------------------------------------------------
-    if enable_streaming:
-        full_reply = ""
-        full_reasoning = ""
+    if mode == "agent":
         try:
-            print("Agent: ", end="", flush=True)
-            for content_chunk, reasoning_chunk in client.chat_stream(messages_for_api):
-                if content_chunk:
-                    print(content_chunk, end="", flush=True)
-                    full_reply += content_chunk
-                if reasoning_chunk:
-                    full_reasoning += reasoning_chunk
-            print()  # 流结束后换行
-        except KeyboardInterrupt:
-            # 用户按 Ctrl+C 中断流式生成
-            print("\n[已中断]")
-            # 移除已加入的用户消息，保持历史干净（未完成的不写入）
+            for round_idx in range(MAX_TOOL_ROUNDS):
+                is_first_round = (round_idx == 0)
+                full_reply = ""
+                full_reasoning = ""
+                pending_content = ""
+                tool_calls_seen: list[dict] = []
+                reasoning_printed = False  # 标记 [思考] 前缀是否已打印
+
+                try:
+                    print("Agent: ", end="", flush=True)
+                    for chunk in client.chat_stream_with_tools(
+                        messages_for_api, BUILTIN_TOOLS, enable_thinking=enable_thinking
+                    ):
+                        # 处理 tool_call
+                        if chunk.tool_call is not None:
+                            tool_calls_seen.append(chunk.tool_call)
+                            continue
+
+                        # 处理 reasoning_content（思考链）
+                        if chunk.reasoning_content:
+                            full_reasoning += chunk.reasoning_content
+                            if enable_thinking:
+                                if not reasoning_printed:
+                                    print(f"[思考] {chunk.reasoning_content}", end="", flush=True)
+                                    reasoning_printed = True
+                                else:
+                                    print(chunk.reasoning_content, end="", flush=True)
+
+                        # 处理 content（文本）
+                        if chunk.content:
+                            pending_content += chunk.content
+                            # 延迟渲染：先累积不打印
+
+                    # 流结束后的处理
+                    if tool_calls_seen:
+                        # 有工具调用 → 丢弃 pending_content，执行工具
+                        # 先存储 assistant tool_calls 消息
+                        chat_engine.add_assistant_message_with_tool_calls(
+                            tool_calls=tool_calls_seen,
+                            content=pending_content or None,
+                            reasoning_content=full_reasoning or None,
+                        )
+
+                        # 打印工具调用状态
+                        for tc in tool_calls_seen:
+                            func_name = tc["function"]["name"]
+                            args = tc["function"].get("arguments", "{}")
+                            try:
+                                import json as _json
+                                args_display = _json.dumps(
+                                    _json.loads(args), ensure_ascii=False
+                                ) if args else "{}"
+                            except Exception:
+                                args_display = args
+                            print(f"\n[调用工具: {func_name} ({args_display})]")
+
+                        # 执行工具并回传结果
+                        for tc in tool_calls_seen:
+                            func_name = tc["function"]["name"]
+                            try:
+                                import json as _json
+                                args_parsed = _json.loads(tc["function"].get("arguments", "{}"))
+                            except Exception:
+                                args_parsed = {}
+                            tool_result = execute_tool(func_name, args_parsed)
+                            chat_engine.add_tool_message(
+                                tool_call_id=tc["id"],
+                                content=tool_result,
+                            )
+
+                        # 更新消息列表，继续下一轮
+                        messages_for_api = MemoryManager.truncate(
+                            chat_engine.get_messages_for_api(), max_history
+                        )
+                        continue
+                    else:
+                        # 无工具调用 → 打印累积的文本
+                        if pending_content or not is_first_round:
+                            if pending_content:
+                                if reasoning_printed:
+                                    print()  # 思考内容结束后另起一行
+                                print(f"【回答】{pending_content}", end="")
+                            print()  # 换行
+                        full_reply = pending_content
+                        # 写入历史
+                        chat_engine.add_assistant_message(
+                            full_reply, reasoning_content=full_reasoning or None
+                        )
+                        return
+
+                except KeyboardInterrupt:
+                    print("\n[已中断]")
+                    chat_engine.messages.pop()
+                    return
+
+            # MAX_TOOL_ROUNDS 超限
+            print_error("工具调用轮次过多，已强制终止。请尝试简化问题。")
             chat_engine.messages.pop()
             return
+
         except QwenClientError as exc:
             print()
             print_error(str(exc))
             chat_engine.messages.pop()
             return
 
-        # 流式成功结束，将完整回复追加到历史（含 reasoning_content）
-        chat_engine.add_assistant_message(full_reply, reasoning_content=full_reasoning or None)
-        return
-
     # -----------------------------------------------------------
-    # 路径 B：工具调用（非流式）
-    # -----------------------------------------------------------
-    if enable_tools:
-        try:
-            # 工具调用可能涉及多轮 back-and-forth（模型请求工具 → 执行 → 回传 → 模型继续）
-            for round_idx in range(MAX_TOOL_ROUNDS):
-                response: ChatResponse = client.chat_with_tools(
-                    messages_for_api, tools=BUILTIN_TOOLS
-                )
-
-                # 情况 B1：模型返回了 tool_calls，需要执行工具并将结果回传
-                if response.tool_calls:
-                    # 第一步：把 assistant 的 tool_calls 声明存入历史
-                    # OpenAI 格式要求：assistant 消息必须包含 tool_calls，后续 tool 消息才能与之关联
-                    chat_engine.add_assistant_message_with_tool_calls(
-                        tool_calls=response.tool_calls,
-                        content=response.content,
-                    )
-
-                    # 第二步：逐个执行工具，并将结果以 tool 角色追加到历史
-                    for call in response.tool_calls:
-                        # 提取工具名和参数
-                        func_name = call["function"]["name"]
-                        # arguments 是 JSON 字符串，需解析为 dict
-                        import json
-                        try:
-                            args = json.loads(call["function"]["arguments"])
-                        except json.JSONDecodeError:
-                            args = {}
-
-                        # 执行工具并获取结果
-                        tool_result = execute_tool(func_name, args)
-
-                        # 将结果回传到对话历史，必须携带 tool_call_id
-                        chat_engine.add_tool_message(
-                            tool_call_id=call["id"],
-                            content=tool_result,
-                        )
-
-                    # 第三步：更新 messages_for_api，进入下一轮请求
-                    messages_for_api = MemoryManager.truncate(
-                        chat_engine.get_messages_for_api(), max_history
-                    )
-                    # 继续循环，让模型基于工具结果生成最终回复
-                    continue
-
-                # 情况 B2：模型返回纯文本，没有 tool_calls，对话结束
-                reply_text = response.content or ""
-                print(f"Agent: {reply_text}")
-                chat_engine.add_assistant_message(reply_text)
-                return
-
-            # 如果循环走完 MAX_TOOL_ROUNDS 仍未得到纯文本回复，说明工具调用深度超限
-            print_error("工具调用轮次过多，已强制终止。请尝试简化问题。")
-            # 回滚本次用户输入，避免脏历史
-            chat_engine.messages.pop()
-            return
-
-        except QwenClientError as exc:
-            print_error(str(exc))
-            chat_engine.messages.pop()
-            return
-
-    # -----------------------------------------------------------
-    # 路径 C：普通非流式对话（原始行为，向后兼容）
+    # 路径 B：normal 模式 —— 纯文本对话
     # -----------------------------------------------------------
     try:
-        reply = client.chat(messages_for_api)
+        response: ChatResponse = client.chat(messages_for_api, enable_thinking=enable_thinking)
     except QwenClientError as exc:
-        # 网络或服务异常：提示用户，并回滚最后一条用户消息，
-        # 这样用户可以重新输入而不会产生重复上下文。
         print_error(str(exc))
         chat_engine.messages.pop()
         return
 
-    # 打印回复并追加到历史
-    print(f"Agent: {reply}")
-    chat_engine.add_assistant_message(reply)
+    reply_text = response.content or ""
+    print(f"Agent: {reply_text}")
+
+    # 如果有推理内容，显示思考链
+    if enable_thinking and response.reasoning_content:
+        print(f"[思考] {response.reasoning_content}")
+
+    # 写入历史（含 reasoning_content）
+    chat_engine.add_assistant_message(reply_text, reasoning_content=response.reasoning_content)
 
 
 def main() -> int:
@@ -232,16 +291,11 @@ def main() -> int:
         os.getenv("QWEN_MAX_HISTORY_MESSAGES", "20")
     )
 
-    # 功能开关：环境变量控制是否启用流式输出和工具调用
-    enable_streaming = os.getenv("QWEN_ENABLE_STREAMING", "").lower() in ("true", "1", "yes")
-    enable_tools = os.getenv("QWEN_ENABLE_TOOLS", "").lower() in ("true", "1", "yes")
+    # 对话模式：QWEN_AGENT_MODE 统一控制（normal / agent）
+    mode = parse_agent_mode()
 
-    # 流式输出和工具调用互斥：当前实现不支持同时开启
-    if enable_streaming and enable_tools:
-        print("[错误] QWEN_ENABLE_STREAMING 和 QWEN_ENABLE_TOOLS 不能同时为 true。\n"
-              "  工具调用模式：关闭流式  QWEN_ENABLE_STREAMING=false\n"
-              "  流式对话模式：关闭工具  QWEN_ENABLE_TOOLS=false")
-        return 1
+    # 思考模式：默认开启，由 /think 命令动态切换
+    enable_thinking = True
 
     # 初始化记忆管理和对话引擎
     memory = MemoryManager()
@@ -261,7 +315,7 @@ def main() -> int:
         max_tokens=args.max_tokens,
     )
 
-    print_welcome(session_id, enable_streaming, enable_tools, client.model)
+    print_welcome(session_id, mode, enable_thinking, client.model)
 
     # ============================================================
     # 交互主循环
@@ -281,7 +335,25 @@ def main() -> int:
             # 忽略空输入
             continue
 
-        # ------------------- 内置命令处理 -------------------
+        # ------------------- /think 命令处理 -------------------
+        think_result = parse_think_command(user_input)
+        if think_result["action"] == "status":
+            status_text = "开启" if enable_thinking else "关闭"
+            print(f"思考模式: {status_text}")
+            continue
+        elif think_result["action"] == "on":
+            enable_thinking = True
+            print("思考模式已开启")
+            continue
+        elif think_result["action"] == "off":
+            enable_thinking = False
+            print("思考模式已关闭")
+            continue
+        elif think_result["action"] == "invalid":
+            print(think_result["hint"])
+            continue
+
+        # ------------------- 其他内置命令处理 -------------------
         if user_input == "/clear":
             chat_engine.clear()
             print("会话历史已清空。")
@@ -303,13 +375,10 @@ def main() -> int:
             continue
 
         if user_input.startswith("/model"):
-            # 提取参数：去掉 "/model" 后 trim 空白
             arg = user_input[len("/model"):].strip()
             if not arg:
-                # 无参数：显示当前模型
                 print(f"当前模型: {client.model}")
             else:
-                # 支持简写：flash ↔ deepseek-v4-flash, pro ↔ deepseek-v4-pro
                 normalized = arg.lower()
                 target_model = None
                 for m in QwenClient.SUPPORTED_MODELS:
@@ -330,14 +399,13 @@ def main() -> int:
             break
 
         # ------------------- 正常对话流程 -------------------
-        # 将单轮对话逻辑封装到 handle_turn()，保持主循环简洁
         handle_turn(
             client=client,
             chat_engine=chat_engine,
             user_input=user_input,
             max_history=max_history,
-            enable_streaming=enable_streaming,
-            enable_tools=enable_tools,
+            mode=mode,
+            enable_thinking=enable_thinking,
         )
 
     return 0

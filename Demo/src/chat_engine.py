@@ -35,14 +35,18 @@ class ChatEngine:
             msg["reasoning_content"] = reasoning_content
         self._messages.append(msg)
 
-    def add_assistant_message_with_tool_calls(self, tool_calls: list[dict], content: str | None = None) -> None:
+    def add_assistant_message_with_tool_calls(self, tool_calls: list[dict], content: str | None = None, reasoning_content: str | None = None) -> None:
         """
         将模型声明的工具调用请求追加到对话历史。
 
         OpenAI 格式要求：当 assistant 要调用工具时，其消息必须包含 tool_calls 列表，
         content 通常为 null。后续请求中必须保留此消息，否则模型无法正确关联 tool 结果。
+
+        DeepSeek V4 thinking 模式下，reasoning_content 必须一并回传，否则 API 报 400 错误。
         """
         msg: dict = {"role": "assistant", "content": content, "tool_calls": tool_calls}
+        if reasoning_content:
+            msg["reasoning_content"] = reasoning_content
         self._messages.append(msg)
 
     def add_tool_message(self, tool_call_id: str, content: str) -> None:

@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from dataclasses import dataclass
 
 import requests
@@ -30,16 +31,127 @@ class QwenAPIError(QwenClientError):
 
 
 @dataclass
-class ChatResponse:
+class StreamChunk:
     """
-    工具调用接口的统一返回结构。
+    流式响应中的单个事件单元，统一承载文本、推理和工具调用事件。
 
     属性:
-        content:   模型的文本回复内容。若模型只返回 tool_calls 而无文本，则为 None。
-        tool_calls: 模型声明的工具调用列表。若无工具调用，则为 None。
+        content:           模型生成的文本增量。纯文本时为非 None。
+        reasoning_content: 思考链增量（DeepSeek V4 thinking 模式）。非 thinking 模式为 None。
+        tool_call:         已累积完成的工具调用（dict）。无工具调用时为 None。
+    """
+    content: str | None = None
+    reasoning_content: str | None = None
+    tool_call: dict | None = None
+
+
+@dataclass
+class ChatResponse:
+    """
+    API 响应的统一返回结构。
+
+    属性:
+        content:           模型的文本回复内容。若模型只返回 tool_calls 而无文本，则为 None。
+        tool_calls:        模型声明的工具调用列表。若无工具调用，则为 None。
+        reasoning_content: 思考链内容（thinking 模式激活时返回）。默认 None。
     """
     content: str | None
     tool_calls: list[dict] | None
+    reasoning_content: str | None = None
+
+
+def _process_tool_call_deltas(
+    delta_tool_calls: list[dict] | None,
+    acc: dict[int, dict],
+    stream_ended: bool = False,
+) -> list[StreamChunk]:
+    """
+    处理 SSE 流中的 tool_calls 增量，累积并产出完整的 tool_call 事件。
+
+    完成检测规则（与 design.md Decision 3 一致）：
+      - 当前批次的 delta 中包含比已累积 index 更高的 index → 更低的 index 已完整
+      - 流结束 (stream_ended=True) → 所有累积中的 tool_call 都可产出（含空 arguments）
+
+    参数:
+        delta_tool_calls: choices[0].delta.tool_calls 中的原始数组。
+        acc:              tool_call 累积器：{index: {id, function_name, function_arguments}}
+        stream_ended:     SSE 流已结束，强制产出所有可完成的 tool_call。
+
+    返回:
+        已完成的 tool_call StreamChunk 列表。
+    """
+    completed: list[StreamChunk] = []
+
+    max_idx_in_batch: int | None = None
+
+    # 1. 累积增量 + 记录本批次最大 index
+    if delta_tool_calls:
+        for tc in delta_tool_calls:
+            index = tc.get("index")
+            if index is None:
+                continue
+            if max_idx_in_batch is None or index > max_idx_in_batch:
+                max_idx_in_batch = index
+
+            if index not in acc:
+                acc[index] = {"id": None, "function_name": None, "function_arguments": ""}
+
+            entry = acc[index]
+            if tc.get("id"):
+                entry["id"] = tc["id"]
+
+            fn = tc.get("function", {})
+            if fn.get("name"):
+                entry["function_name"] = fn["name"]
+            if fn.get("arguments"):
+                entry["function_arguments"] += fn["arguments"]
+
+    # 2. 产出所有 index < max_idx_in_batch 的完整 tool_call
+    if max_idx_in_batch is not None:
+        completed_indices: list[int] = []
+        for idx, entry in acc.items():
+            if idx < max_idx_in_batch and entry["id"] is not None and entry["function_name"] is not None:
+                tool_call_dict: dict = {
+                    "id": entry["id"],
+                    "type": "function",
+                    "function": {
+                        "name": entry["function_name"],
+                        "arguments": entry["function_arguments"],
+                    },
+                }
+                completed.append(StreamChunk(tool_call=tool_call_dict))
+                completed_indices.append(idx)
+        for idx in completed_indices:
+            del acc[idx]
+
+    # 3. 流结束时产出所有剩余完整 tool_call + 警告不完整的
+    if stream_ended:
+        for idx, entry in list(acc.items()):
+            if entry["id"] is not None and entry["function_name"] is not None:
+                tool_call_dict: dict = {
+                    "id": entry["id"],
+                    "type": "function",
+                    "function": {
+                        "name": entry["function_name"],
+                        "arguments": entry["function_arguments"],
+                    },
+                }
+                completed.append(StreamChunk(tool_call=tool_call_dict))
+                del acc[idx]
+            else:
+                missing = []
+                if entry["id"] is None:
+                    missing.append("id")
+                if entry["function_name"] is None:
+                    missing.append("function.name")
+                print(
+                    f"[警告] 流结束时发现不完整的 tool_call (index={idx})，"
+                    f"缺少字段: {', '.join(missing)}，已丢弃",
+                    file=sys.stderr,
+                )
+                del acc[idx]
+
+    return completed
 
 
 class QwenClient:
@@ -132,15 +244,16 @@ class QwenClient:
 
         return response
 
-    def chat(self, messages: list[dict]) -> str:
+    def chat(self, messages: list[dict], enable_thinking: bool = False) -> ChatResponse:
         """
-        发送一次对话请求并返回模型的回复文本。
+        发送一次对话请求并返回模型的回复。
 
         参数:
-            messages: 消息列表，每条消息包含 role（user/assistant）和 content。
+            messages:        消息列表，每条消息包含 role（user/assistant）和 content。
+            enable_thinking: 是否开启 DeepSeek 思考模式（thinking），默认关闭。
 
         返回:
-            模型生成的 assistant 回复内容。
+            ChatResponse 对象，包含 content、tool_calls（始终为 None）和 reasoning_content。
 
         异常:
             QwenConnectionError: 连接失败或超时。
@@ -152,15 +265,20 @@ class QwenClient:
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
-            "thinking": {"type": "disabled"},  # 禁用思考链，避免 reasoning_content 回传问题
+            "thinking": {"type": "enabled"} if enable_thinking else {"type": "disabled"},
         }
 
         response = self._post(payload)
 
-        # 解析成功响应，提取 assistant 的回复文本
+        # 解析成功响应，提取 assistant 的回复内容
         try:
             data = response.json()
-            return data["choices"][0]["message"]["content"]
+            message = data["choices"][0]["message"]
+            return ChatResponse(
+                content=message.get("content"),
+                tool_calls=None,
+                reasoning_content=message.get("reasoning_content"),
+            )
         except (KeyError, IndexError, TypeError) as exc:
             # 如果返回体格式不符合预期，给出明确的异常提示
             raise QwenAPIError(f"模型服务返回了非预期格式: {exc}") from exc
@@ -279,3 +397,86 @@ class QwenClient:
             tool_calls = None
 
         return ChatResponse(content=content, tool_calls=tool_calls)
+
+    def chat_stream_with_tools(
+        self,
+        messages: list[dict],
+        tools: list[dict],
+        enable_thinking: bool = False,
+    ):
+        """
+        流式对话 + 工具调用协同工作。
+
+        在流式 SSE 解析中同时提取 delta.content（文本增量）、
+        delta.reasoning_content（思考链增量）和 delta.tool_calls（工具调用增量），
+        产出统一的 StreamChunk 事件。
+
+        参数:
+            messages:        消息列表（可包含 user、assistant、tool 角色）。
+            tools:            OpenAI 格式的工具定义列表。
+            enable_thinking: 是否开启思考模式，默认关闭。
+
+        返回:
+            StreamChunk 生成器，按流到达顺序 yield。
+
+        异常:
+            QwenConnectionError / QwenAPIError: 与 cache() 一致。
+        """
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "tools": tools,
+            "tool_choice": "auto",
+            "stream": True,
+            "thinking": {"type": "enabled"} if enable_thinking else {"type": "disabled"},
+        }
+
+        response = self._post(payload, stream=True)
+        response.encoding = "utf-8"
+
+        # tool_calls 累积器，按 index 分组
+        acc: dict[int, dict] = {}
+
+        for line in response.iter_lines(decode_unicode=True):
+            if not line:
+                continue
+            if not line.startswith("data: "):
+                continue
+
+            data_str = line[len("data: "):]
+            if data_str.strip() == "[DONE]":
+                break
+
+            try:
+                data = json.loads(data_str)
+            except json.JSONDecodeError as exc:
+                raise QwenAPIError(
+                    f"SSE 数据行解析失败: {exc} (原始数据: {data_str!r})"
+                ) from exc
+
+            choices = data.get("choices")
+            if not choices:
+                continue
+
+            delta = choices[0].get("delta", {})
+            content_chunk = delta.get("content") or ""
+            reasoning_chunk = delta.get("reasoning_content") or ""
+            raw_tool_calls = delta.get("tool_calls")
+
+            # 1. 产出 content / reasoning 文本 chunk
+            if content_chunk or reasoning_chunk:
+                yield StreamChunk(
+                    content=content_chunk or None,
+                    reasoning_content=reasoning_chunk or None,
+                )
+
+            # 2. 处理 tool_calls 增量
+            if raw_tool_calls:
+                completed = _process_tool_call_deltas(raw_tool_calls, acc)
+                yield from completed
+
+        # 3. 流结束：产出所有累积完成的 tool_call
+        completed = _process_tool_call_deltas(None, acc, stream_ended=True)
+        yield from completed
